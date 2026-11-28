@@ -1,0 +1,44 @@
+{
+  "mode": "local",
+  "phases": [
+    {
+      "name": "kill store1 (restart, rebuild, then store2 killed to prove it)",
+      "start": 4.0,
+      "fault_end": 12.0,
+      "stop": 16.2,
+      "reads": 1546,
+      "errors": 0,
+      "p50_ms": 1.3,
+      "p99_ms": 3.7,
+      "extra_check": true,
+      "passed": true
+    },
+    {
+      "name": "kill cache1",
+      "start": 16.9,
+      "fault_end": 24.9,
+      "stop": 29.1,
+      "reads": 1546,
+      "errors": 0,
+      "p50_ms": 1.2,
+      "p99_ms": 3.7,
+      "extra_check": true,
+      "passed": true
+    },
+    {
+      "name": "partition store1",
+      "start": 29.1,
+      "fault_end": 37.1,
+      "stop": 41.1,
+      "reads": 1334,
+      "errors": 0,
+      "p50_ms": 1.3,
+      "p99_ms": 3.5,
+      "extra_check": true,
+      "passed": true
+    }
+  ],
+  "all_passed": true,
+  "total_reads": 6863,
+  "total_errors": 0
+}

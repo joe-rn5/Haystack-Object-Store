@@ -1,0 +1,94 @@
+name: haystack
+
+x-node: &node
+  build: .
+  mem_limit: 256m
+  networks: [haystack_net]
+
+services:
+  directory:
+    <<: *node
+    container_name: directory
+    command: ["/app/directory"]
+    environment: {DATA_DIR: /data}
+    volumes: ["directory-data:/data"]
+    healthcheck:
+      test: ["CMD", "/app/directory", "fetch", "/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  dircache:
+    <<: *node
+    container_name: dircache
+    command: ["/app/cache"]
+    healthcheck:
+      test: ["CMD", "/app/cache", "fetch", "/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  cache1:
+    <<: *node
+    container_name: cache1
+    command: ["/app/cache"]
+    healthcheck:
+      test: ["CMD", "/app/cache", "fetch", "/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  store1:
+    <<: *node
+    container_name: store1
+    command: ["/app/store"]
+    environment: {DATA_DIR: /data}
+    volumes: ["store1-data:/data"]
+    healthcheck:
+      test: ["CMD", "/app/store", "fetch", "/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  store2:
+    <<: *node
+    container_name: store2
+    command: ["/app/store"]
+    environment: {DATA_DIR: /data}
+    volumes: ["store2-data:/data"]
+    healthcheck:
+      test: ["CMD", "/app/store", "fetch", "/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  frontend:
+    <<: *node
+    container_name: frontend
+    command: ["/app/frontend"]
+    ports: ["8080:8080"]
+    environment:
+      DIRECTORY_URL: http://directory:9000
+      DIRCACHE_URL: http://dircache:6000
+      CACHE_URL: http://cache1:6000
+      STORES: store1=http://store1:7000,store2=http://store2:7000
+    depends_on:
+      directory: {condition: service_healthy}
+      dircache: {condition: service_healthy}
+      cache1: {condition: service_healthy}
+      store1: {condition: service_healthy}
+      store2: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "/app/frontend", "fetch", "/healthz"]
+      interval: 3s
+      timeout: 4s
+      retries: 15
+
+networks:
+  haystack_net:
+    name: haystack_net
+
+volumes:
+  directory-data:
+  store1-data:
+  store2-data:
