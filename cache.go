@@ -137,6 +137,7 @@ func runCache() {
 					stats.Add("haystack_cache_evictions_total", float64(n))
 				}
 				w.Header().Set("X-Cache", "MISS")
+				w.Header().Set("X-Origin", strconv.Itoa(i)) // which origin answered
 				w.Header().Set("X-Failed", strings.Join(failed, ","))
 				Reply(w, 200, ctype, data)
 				return

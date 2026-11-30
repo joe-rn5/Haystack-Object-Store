@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	crand "crypto/rand"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,9 @@ import (
 	"github.com/HugoSmits86/nativewebp"
 	xdraw "golang.org/x/image/draw"
 )
+
+//go:embed index.html
+var indexHTML []byte
 
 const (
 	storeDownFor = 10 * time.Second // a failed store is tried last for this long
@@ -195,7 +199,7 @@ func parseRecord(body []byte) (*Record, error) {
 	return &r, nil
 }
 
-func fetchPhoto(pid, size string, rec *Record) ([]byte, error) {
+func fetchPhoto(pid, size string, rec *Record) ([]byte, string, error) {
 	var names []string
 	for _, n := range ordered(rec.Stores) {
 		if _, ok := storeURLs[n]; ok {
@@ -223,14 +227,18 @@ func fetchPhoto(pid, size string, rec *Record) ([]byte, error) {
 			case 200:
 				if hdr.Get("X-Cache") == "HIT" {
 					fstats.Inc("haystack_cache_hits_total")
-				} else {
-					fstats.Inc("haystack_cache_misses_total")
+					return body, "HIT", nil
 				}
-				return body, nil
+				fstats.Inc("haystack_cache_misses_total")
+				served := "MISS"
+				if i, err := strconv.Atoi(hdr.Get("X-Origin")); err == nil && i < len(names) {
+					served = "MISS from " + names[i]
+				}
+				return body, served, nil
 			case 404:
-				return nil, errNotFound
+				return nil, "", errNotFound
 			}
-			return nil, errUnavailable
+			return nil, "", errUnavailable
 		}
 	}
 	fstats.Inc("haystack_cache_bypass_total") // cache is down: go straight to the stores
@@ -242,14 +250,14 @@ func fetchPhoto(pid, size string, rec *Record) ([]byte, error) {
 			continue
 		}
 		if st == 200 {
-			return body, nil
+			return body, "NO CACHE, read from " + names[i], nil
 		}
 		notFound = notFound || st == 404
 	}
 	if notFound {
-		return nil, errNotFound
+		return nil, "", errNotFound
 	}
-	return nil, errUnavailable
+	return nil, "", errUnavailable
 }
 
 // ---- handlers ----
@@ -268,8 +276,9 @@ func handleRead(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("id")
 	rec, err := lookup(pid)
 	var data []byte
+	var served string
 	if err == nil {
-		data, err = fetchPhoto(pid, size, rec)
+		data, served, err = fetchPhoto(pid, size, rec)
 	}
 	if errors.Is(err, errUnavailable) {
 		fstats.Inc("haystack_read_errors_total")
@@ -281,6 +290,8 @@ func handleRead(w http.ResponseWriter, r *http.Request) {
 		Text(w, 404, "not found")
 		return
 	}
+	w.Header().Set("X-Served", served)                          // HIT / MISS from storeN: shown by the web page
+	w.Header().Set("X-Replicas", strings.Join(rec.Stores, ",")) // which stores hold this photo
 	Reply(w, 200, "image/webp", data)
 }
 
@@ -412,6 +423,7 @@ func runFrontend() {
 		}
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { Reply(w, 200, "text/html; charset=utf-8", indexHTML) })
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /metrics", handleMetrics)
 	mux.HandleFunc("POST /photos", handleUpload)
