@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Haystack photo store</title>
+<style>
+  :root { --bg:#fafaf7; --fg:#222; --muted:#666; --card:#fff; --line:#ddd; --hit:#1b7f3b; --miss:#b45309; --bad:#b91c1c; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#16181b; --fg:#e8e8e8; --muted:#9aa0a6; --card:#1f2226; --line:#33373d; --hit:#4ade80; --miss:#fbbf24; --bad:#f87171; } }
+  body { font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); max-width:980px; margin:0 auto; padding:24px 16px; }
+  h1 { margin:0 0 4px; } p.sub { margin:0 0 18px; color:var(--muted); }
+  .bar { display:flex; gap:12px; flex-wrap:wrap; align-items:center; padding:12px; background:var(--card); border:1px solid var(--line); border-radius:10px; margin-bottom:14px; }
+  .stat b { font-size:1.2em; } .stat span { color:var(--muted); font-size:.85em; display:block; }
+  button, label.btn { background:var(--fg); color:var(--bg); border:0; border-radius:8px; padding:8px 14px; cursor:pointer; font:inherit; }
+  button.ghost { background:transparent; color:var(--fg); border:1px solid var(--line); padding:4px 10px; font-size:.85em; }
+  button.danger { color:var(--bad); }
+  input[type=file] { display:none; }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px; }
+  .card img { width:100%; height:130px; object-fit:contain; background:rgba(128,128,128,.12); border-radius:6px; }
+  .meta { font-size:.82em; margin:8px 0; line-height:1.5; color:var(--muted); }
+  .hit { color:var(--hit); font-weight:600; } .miss { color:var(--miss); font-weight:600; } .bad { color:var(--bad); font-weight:600; }
+  .row { display:flex; gap:6px; flex-wrap:wrap; }
+  details { margin-top:18px; color:var(--muted); } code { background:rgba(128,128,128,.18); padding:1px 5px; border-radius:4px; }
+  #msg { color:var(--muted); font-size:.9em; margin:6px 0 12px; min-height:1.2em; }
+</style></head>
+<body>
+<h1>Haystack photo store</h1>
+<p class="sub">Upload a photo, then read it twice: the first read comes from a store, the second from the cache.</p>
+
+<div class="bar">
+  <label class="btn">Upload photo(s)<input id="file" type="file" accept="image/png,image/jpeg,image/gif" multiple></label>
+  <div class="stat"><b id="hits">0</b><span>cache hits</span></div>
+  <div class="stat"><b id="misses">0</b><span>cache misses</span></div>
+  <div class="stat"><b id="p50">-</b><span>read p50</span></div>
+  <div class="stat"><b id="p99">-</b><span>read p99</span></div>
+  <div class="stat"><b id="health">-</b><span>/healthz</span></div>
+</div>
+<div id="msg"></div>
+<div id="grid"></div>
+
+<details open><summary>What am I looking at?</summary>
+<p><b>Upload:</b> the front end makes a thumbnail and a full-size WebP and writes both to <code>store1</code> and <code>store2</code> (2 copies), then records the photo in the directory.<br>
+<b>Read:</b> directory lookup (which stores hold it?), then the photo cache. <span class="hit">HIT</span> = served from cache RAM.
+<span class="miss">MISS from storeN</span> = the cache fetched it from that store (one disk read) and kept it.<br>
+<b>Delete:</b> the directory forgets the photo first, so it is gone at once; caches are cleared and the stores write a tombstone.<br>
+Try it: upload, click "read again" (HIT), then stop a node, e.g. <code>docker kill store1</code>, and read again: the photo is still served from the other replica.</p>
+</details>
+
+<script>
+const grid = document.getElementById('grid'), msg = document.getElementById('msg');
+let ids = [];
+try { ids = JSON.parse(localStorage.getItem('haystack_ids') || '[]'); } catch (e) {}
+const save = () => { try { localStorage.setItem('haystack_ids', JSON.stringify(ids)); } catch (e) {} };
+
+function card(id) {
+  const el = document.createElement('div'); el.className = 'card'; el.id = 'c-' + id;
+  el.innerHTML = '<img alt=""><div class="meta"></div><div class="row"></div>';
+  const row = el.querySelector('.row');
+  const mk = (t, cls, fn) => { const b = document.createElement('button'); b.className = 'ghost ' + cls; b.textContent = t; b.onclick = fn; row.appendChild(b); };
+  mk('read again', '', () => load(id));
+  mk('full size', '', () => openFull(id));
+  mk('delete', 'danger', () => del(id));
+  grid.prepend(el); load(id); return el;
+}
+
+async function load(id) {
+  const el = document.getElementById('c-' + id); if (!el) return;
+  const meta = el.querySelector('.meta'), img = el.querySelector('img');
+  const t0 = performance.now();
+  try {
+    const r = await fetch('/photos/' + id + '?size=thumb');
+    const ms = (performance.now() - t0).toFixed(1);
+    if (r.status === 404) { meta.innerHTML = '<span class="bad">404: deleted or unknown</span>'; img.removeAttribute('src'); return; }
+    if (!r.ok) { meta.innerHTML = '<span class="bad">error ' + r.status + '</span>'; return; }
+    const served = r.headers.get('X-Served') || '?', replicas = r.headers.get('X-Replicas') || '?';
+    img.src = URL.createObjectURL(await r.blob());
+    const cls = served === 'HIT' ? 'hit' : 'miss';
+    meta.innerHTML = '<span class="' + cls + '">' + served + '</span> in ' + ms + ' ms<br>copies on: ' + replicas + '<br>id ' + id.slice(0, 8) + '…';
+  } catch (e) { meta.innerHTML = '<span class="bad">network error</span>'; }
+}
+
+async function openFull(id) {
+  const r = await fetch('/photos/' + id + '?size=full');
+  if (r.ok) window.open(URL.createObjectURL(await r.blob()), '_blank');
+}
+
+async function del(id) {
+  const r = await fetch('/photos/' + id, { method: 'DELETE' });
+  if (r.status === 204 || r.status === 200 || r.status === 404) {
+    ids = ids.filter(x => x !== id); save();
+    const el = document.getElementById('c-' + id); if (el) el.remove();
+    msg.textContent = 'Deleted. Reading that id now returns 404, even though it was cached.';
+  }
+}
+
+document.getElementById('file').onchange = async e => {
+  for (const f of e.target.files) {
+    msg.textContent = 'Uploading ' + f.name + '…';
+    const r = await fetch('/photos', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: f });
+    if (r.status === 201) { const id = (await r.json()).id; ids.push(id); save(); card(id); msg.textContent = 'Uploaded ' + f.name + '.'; }
+    else msg.textContent = 'Upload failed (' + r.status + '): ' + (await r.text());
+  }
+  e.target.value = '';
+};
+
+const num = (t, n) => { const m = t.match(new RegExp('^' + n.replace(/[{}"=.]/g, '\\$&') + ' ([0-9.eE+-]+)$', 'm')); return m ? parseFloat(m[1]) : 0; };
+async function poll() {
+  try {
+    const t = await (await fetch('/metrics')).text();
+    document.getElementById('hits').textContent = num(t, 'haystack_cache_hits_total');
+    document.getElementById('misses').textContent = num(t, 'haystack_cache_misses_total');
+    document.getElementById('p50').textContent = (num(t, 'haystack_read_latency_seconds{quantile="0.5"}') * 1000).toFixed(1) + ' ms';
+    document.getElementById('p99').textContent = (num(t, 'haystack_read_latency_seconds{quantile="0.99"}') * 1000).toFixed(1) + ' ms';
+    const h = await fetch('/healthz'); const el = document.getElementById('health');
+    el.textContent = h.status === 200 ? 'ok' : h.status; el.className = h.status === 200 ? 'hit' : 'bad';
+  } catch (e) { document.getElementById('health').textContent = 'down'; }
+}
+ids.forEach(card); poll(); setInterval(poll, 2000);
+</script>
+</body></html>
