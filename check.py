@@ -1,22 +1,202 @@
 #!/usr/bin/env python3
-"""Failure tests: kill a store, kill the cache, partition a store; reads run continuously throughout.
-  python3 tests/failure_tests.py --mode docker     (needs `docker compose up -d --build --wait` first)
-  python3 tests/failure_tests.py --mode local      (nodes as local processes, no Docker)
-Writes results/failure_results.json and results/failure_timeline.png."""
+"""All checks in one file (Python standard library only; matplotlib optional, for the graph).
+
+  python3 check.py smoke   [--base http://localhost:8080]   API contract checks
+  python3 check.py failure [--mode docker|local]            kill store / kill cache / partition store + graph
+                                                            (local = all nodes as local processes, needs Go)
+"""
 import argparse
 import json
 import os
 import random
 import re
+import signal
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from smoke import http, make_png, upload  # noqa: E402
+ROOT = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(ROOT, "bin", "haystack")
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+def make_png(w=200, h=150, seed=0):
+    rnd = random.Random(seed)
+    raw = b"".join(b"\x00" + rnd.randbytes(w * 3) for _ in range(h))
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def http(method, url, body=None, headers=None, timeout=15):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def upload(base, png):
+    st, _, body = http("POST", f"{base}/photos", png, {"Content-Type": "image/png"})
+    assert st == 201, f"upload status {st}"
+    return json.loads(body)["id"]
+
+
+def metric(base, name):
+    text = http("GET", f"{base}/metrics")[2].decode()
+    m = re.search(rf"^{re.escape(name)}(?:\{{[^}}]*\}})? ([0-9.eE+-]+)$", text, re.M)
+    return float(m.group(1)) if m else 0.0
+
+
+def smoke(base):
+    results = []
+
+    def check(name, fn):
+        try:
+            fn()
+            results.append((name, True, ""))
+            print(f"PASS  {name}")
+        except Exception as e:
+            results.append((name, False, repr(e)))
+            print(f"FAIL  {name}: {e!r}")
+
+    state = {}
+
+    def health():
+        assert http("GET", f"{base}/healthz")[0] == 200
+
+    def upload_read():
+        pid = upload(base, make_png(seed=1))
+        state["id"] = pid
+        s1, h1, full = http("GET", f"{base}/photos/{pid}?size=full")
+        s2, h2, thumb = http("GET", f"{base}/photos/{pid}?size=thumb")
+        assert s1 == s2 == 200
+        assert h1["Content-Type"].startswith("image/") and h2["Content-Type"].startswith("image/")
+        assert len(thumb) < len(full), (len(thumb), len(full))
+
+    def unknown():
+        assert http("GET", f"{base}/photos/{'0' * 32}?size=full")[0] == 404
+        assert http("GET", f"{base}/photos/nope?size=thumb")[0] == 404
+
+    def bulk():
+        ids = [upload(base, make_png(80, 60, seed=100 + i)) for i in range(50)]
+        assert len(set(ids)) == 50
+        for _ in range(2):
+            first = [http("GET", f"{base}/photos/{i}?size=full")[2] for i in ids]
+            state.setdefault("bulk", first)
+            assert first == state["bulk"]
+
+    def cache_hits():
+        pid = state["id"]
+        http("GET", f"{base}/photos/{pid}?size=full")
+        before = metric(base, "haystack_cache_hits_total")
+        for _ in range(3):
+            http("GET", f"{base}/photos/{pid}?size=full")
+        assert metric(base, "haystack_cache_hits_total") > before
+
+    def concurrent():
+        pid = state["id"]
+        want = http("GET", f"{base}/photos/{pid}?size=full")[2]
+        lat = []
+
+        def one(_):
+            t = time.time()
+            st, _, b = http("GET", f"{base}/photos/{pid}?size=full")
+            lat.append(time.time() - t)
+            assert st == 200 and b == want
+        with ThreadPoolExecutor(16) as ex:
+            list(ex.map(one, range(200)))
+        lat.sort()
+        print(f"      p50={lat[100] * 1000:.1f} ms  p99={lat[197] * 1000:.1f} ms")
+
+    def delete():
+        pid = upload(base, make_png(seed=7))
+        for size in ("full", "thumb"):
+            assert http("GET", f"{base}/photos/{pid}?size={size}")[0] == 200     # warm the cache
+        assert http("DELETE", f"{base}/photos/{pid}")[0] in (200, 204)
+        for size in ("full", "thumb"):
+            assert http("GET", f"{base}/photos/{pid}?size={size}")[0] == 404
+
+    for name, fn in [("health", health), ("upload and read", upload_read), ("unknown id", unknown),
+                     ("bulk upload", bulk), ("cache hits", cache_hits), ("concurrent reads", concurrent),
+                     ("delete", delete)]:
+        check(name, fn)
+    return results
+
+
+
+
+PORTS = {"directory": 19100, "dircache": 19101, "cache1": 19102, "store1": 19103, "store2": 19104, "frontend": 18080}
+ROLES = {"directory": "directory", "dircache": "cache", "cache1": "cache",
+         "store1": "store", "store2": "store", "frontend": "frontend"}
+
+
+class LocalCluster:
+    def __init__(self):
+        subprocess.run(["go", "build", "-mod=vendor", "-o", BIN, "."], cwd=ROOT, check=True)
+        self.tmp = tempfile.mkdtemp(prefix="haystack-")
+        self.procs = {}
+        self.stores, self.cache = ["store1", "store2"], "cache1"
+        self.base = f"http://127.0.0.1:{PORTS['frontend']}"
+
+    def _env(self, name):
+        env = dict(os.environ, PORT=str(PORTS[name]), DATA_DIR=os.path.join(self.tmp, name))
+        if name == "frontend":
+            env.update(DIRECTORY_URL=f"http://127.0.0.1:{PORTS['directory']}",
+                       DIRCACHE_URL=f"http://127.0.0.1:{PORTS['dircache']}",
+                       CACHE_URL=f"http://127.0.0.1:{PORTS['cache1']}",
+                       STORES=f"store1=http://127.0.0.1:{PORTS['store1']},store2=http://127.0.0.1:{PORTS['store2']}")
+        return env
+
+    def start(self, name):
+        self.procs[name] = subprocess.Popen([BIN, ROLES[name]], env=self._env(name),
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.wait_healthy(name)
+
+    def wait_healthy(self, name, timeout=20):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{PORTS[name]}/healthz", timeout=1)
+                return
+            except Exception:
+                time.sleep(0.2)
+        raise RuntimeError(f"{name} did not become healthy")
+
+    def up(self):
+        for n in ("directory", "dircache", "cache1", "store1", "store2", "frontend"):
+            self.start(n)
+
+    def down(self):
+        for p in self.procs.values():
+            try:
+                p.send_signal(signal.SIGCONT)
+                p.kill()
+            except Exception:
+                pass
+
+    def kill(self, name):
+        self.procs[name].kill()
+        self.procs[name].wait()
+
+    def partition(self, name):
+        self.procs[name].send_signal(signal.SIGSTOP)
+
+    def heal(self, name):
+        self.procs[name].send_signal(signal.SIGCONT)
+
+    def metrics(self, name):
+        return urllib.request.urlopen(f"http://127.0.0.1:{PORTS[name]}/metrics", timeout=3).read().decode()
 
 
 class DockerCluster:
@@ -43,7 +223,7 @@ class DockerCluster:
         raise RuntimeError(n + " not healthy")
 
     def metrics(self, n):
-        return self.sh("docker", "exec", n, "/app/store", "fetch", "/metrics")
+        return self.sh("docker", "exec", n, "/haystack", "fetch", "7000", "/metrics")
 
 
 def gauge(text, name):
@@ -83,27 +263,17 @@ def pct(vals, p):
     return round(vals[min(len(vals) - 1, int(p * len(vals)))], 1) if vals else None
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["docker", "local"], default="docker")
-    ap.add_argument("--photos", type=int, default=100)
-    ap.add_argument("--hold", type=float, default=8, help="seconds each fault lasts")
-    ap.add_argument("--out", default=os.path.join(ROOT, "results"))
-    a = ap.parse_args()
+def failure(a):
     os.makedirs(a.out, exist_ok=True)
-    if a.mode == "local":
-        from local_cluster import LocalCluster
-        c = LocalCluster()
-    else:
-        c = DockerCluster()
+    c = LocalCluster() if a.mode == "local" else DockerCluster()
     c.up()
     try:
-        run(c, a)
+        failure_run(c, a)
     finally:
         c.down()
 
 
-def run(c, a):
+def failure_run(c, a):
     base, s1, s2, cache = c.base, c.stores[0], c.stores[1], c.cache
     print("uploading photos...")
     ids = [upload(base, make_png(160, 120, seed=i)) for i in range(a.photos)]
@@ -227,5 +397,24 @@ def plot(rows, samples, events, phases, path, mode):
     fig.tight_layout(); fig.savefig(path, dpi=130)
 
 
+
+
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("smoke")
+    s.add_argument("--base", default="http://localhost:8080")
+    s.add_argument("--json")
+    f = sub.add_parser("failure")
+    f.add_argument("--mode", choices=["docker", "local"], default="docker")
+    f.add_argument("--photos", type=int, default=100)
+    f.add_argument("--hold", type=float, default=8, help="seconds each fault lasts")
+    f.add_argument("--out", default=os.path.join(ROOT, "results"))
+    a = ap.parse_args()
+    if a.cmd == "failure":
+        failure(a)
+    else:
+        res = smoke(a.base)
+        if a.json:
+            json.dump([{"check": n, "ok": ok, "error": e} for n, ok, e in res], open(a.json, "w"), indent=2)
+        sys.exit(0 if all(ok for _, ok, _ in res) else 1)

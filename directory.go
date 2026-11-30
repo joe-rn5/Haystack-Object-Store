@@ -13,8 +13,6 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
-
-	"haystack/internal/common"
 )
 
 type Record struct {
@@ -113,9 +111,8 @@ func (d *Directory) Delete(id string) (Record, bool, error) {
 	return r, true, nil
 }
 
-func main() {
-	common.HandleSubcommands("9000")
-	dir := common.Env("DATA_DIR", "/data")
+func runDirectory() {
+	dir := Env("DATA_DIR", "/data")
 	os.MkdirAll(dir, 0o755)
 	d, err := OpenDirectory(filepath.Join(dir, "directory.log"))
 	if err != nil {
@@ -123,55 +120,55 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("replayed log: %d live photos\n", len(d.recs))
-	stats := common.NewCounters()
+	stats := NewCounters()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { common.Text(w, 200, "ok") })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { Text(w, 200, "ok") })
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		live, dead := len(d.recs), d.deleted
 		d.mu.Unlock()
-		common.Text(w, 200, stats.Render(map[string]float64{
+		Text(w, 200, stats.Render(map[string]float64{
 			"haystack_directory_photos_live": float64(live), "haystack_directory_photos_deleted": float64(dead)}))
 	})
 	mux.HandleFunc("PUT /photos/{id}", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		var rec Record
 		if json.Unmarshal(body, &rec) != nil {
-			common.Text(w, 400, "bad json")
+			Text(w, 400, "bad json")
 			return
 		}
 		rec.ID = r.PathValue("id")
 		rec.Created = float64(time.Now().UnixNano()) / 1e9
 		if err := d.Put(rec); err != nil {
-			common.Text(w, 500, err.Error())
+			Text(w, 500, err.Error())
 			return
 		}
 		stats.Inc("haystack_directory_writes_total")
-		common.Text(w, 201, "ok")
+		Text(w, 201, "ok")
 	})
 	mux.HandleFunc("GET /photos/{id}", func(w http.ResponseWriter, r *http.Request) {
 		stats.Inc("haystack_directory_lookups_total")
 		rec, ok := d.Get(r.PathValue("id"))
 		if !ok {
-			common.Text(w, 404, "not found")
+			Text(w, 404, "not found")
 			return
 		}
 		b, _ := json.Marshal(rec)
-		common.Reply(w, 200, "application/json", b)
+		Reply(w, 200, "application/json", b)
 	})
 	mux.HandleFunc("DELETE /photos/{id}", func(w http.ResponseWriter, r *http.Request) {
 		rec, ok, err := d.Delete(r.PathValue("id"))
 		if err != nil {
-			common.Text(w, 500, err.Error())
+			Text(w, 500, err.Error())
 			return
 		}
 		if !ok {
-			common.Text(w, 404, "not found")
+			Text(w, 404, "not found")
 			return
 		}
 		b, _ := json.Marshal(rec)
-		common.Reply(w, 200, "application/json", b)
+		Reply(w, 200, "application/json", b)
 	})
-	common.Serve("9000", mux)
+	Serve("9000", mux)
 }

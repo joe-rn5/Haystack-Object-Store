@@ -1,5 +1,10 @@
-// Package common holds the tiny helpers shared by all four services.
-package common
+// Haystack photo store: one binary, four services.
+//
+//	haystack store | cache | directory | frontend      run a node
+//	haystack fetch <port> <path> [METHOD]               tiny curl (Docker healthchecks, metrics)
+//
+// The helpers shared by all services (counters, HTTP client, server) live in this file.
+package main
 
 import (
 	"bytes"
@@ -104,20 +109,16 @@ func Text(w http.ResponseWriter, code int, s string) { Reply(w, code, "text/plai
 
 // ---- process helpers ----
 
-// HandleSubcommands lets every binary double as a tiny curl so containers need no extra tools:
-//   <bin> fetch /healthz            (used by the Docker healthchecks)
-//   <bin> fetch /metrics
-//   <bin> fetch /compact POST
-// Call it first thing in main(), before any state is opened.
-func HandleSubcommands(defaultPort string) {
-	if len(os.Args) < 3 || os.Args[1] != "fetch" {
-		return
+func runFetch() {
+	if len(os.Args) < 4 {
+		fmt.Fprintln(os.Stderr, "usage: haystack fetch <port> <path> [METHOD]")
+		os.Exit(2)
 	}
 	method := "GET"
-	if len(os.Args) > 3 {
-		method = os.Args[3]
+	if len(os.Args) > 4 {
+		method = os.Args[4]
 	}
-	st, _, data, err := Call(method, "http://127.0.0.1:"+Env("PORT", defaultPort)+os.Args[2], nil, 3*time.Second)
+	st, _, data, err := Call(method, "http://127.0.0.1:"+os.Args[2]+os.Args[3], nil, 3*time.Second)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -127,6 +128,16 @@ func HandleSubcommands(defaultPort string) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+func main() {
+	roles := map[string]func(){"store": runStore, "cache": runCache, "directory": runDirectory,
+		"frontend": runFrontend, "fetch": runFetch}
+	if len(os.Args) < 2 || roles[os.Args[1]] == nil {
+		fmt.Fprintln(os.Stderr, "usage: haystack store|cache|directory|frontend|fetch")
+		os.Exit(2)
+	}
+	roles[os.Args[1]]()
 }
 
 func Serve(defaultPort string, h http.Handler) {

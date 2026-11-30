@@ -1,7 +1,9 @@
 // Haystack Store: one append-only volume file + an in-memory index.
 //
 // Needle on disk:  header | key | data
-//   header = magic(4) keylen(2) flags(1) datalen(4) crc32(4)   (flags=1 -> tombstone)
+//
+//	header = magic(4) keylen(2) flags(1) datalen(4) crc32(4)   (flags=1 -> tombstone)
+//
 // Memory:  key -> (data offset, data length, crc, needle size)
 // Read:    index lookup in RAM + ONE pread on the volume file.
 // Restart: scan the volume file once and rebuild the index (tombstones remove keys).
@@ -21,8 +23,6 @@ import (
 	"regexp"
 	"sync"
 	"time"
-
-	"haystack/internal/common"
 )
 
 const (
@@ -246,9 +246,8 @@ func (v *Volume) snapshot() (entries int, size, live int64) {
 	return len(v.index), v.size, v.liveBytes
 }
 
-func main() {
-	common.HandleSubcommands("7000")
-	dir := common.Env("DATA_DIR", "/data")
+func runStore() {
+	dir := Env("DATA_DIR", "/data")
 	os.MkdirAll(dir, 0o755)
 	vol, err := OpenVolume(filepath.Join(dir, "volume.dat"))
 	if err != nil {
@@ -257,17 +256,17 @@ func main() {
 	}
 	n, _, _ := vol.snapshot()
 	fmt.Printf("rebuilt index: %d objects in %.3fs\n", n, vol.rebuildSecs)
-	stats := common.NewCounters()
+	stats := NewCounters()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { common.Text(w, 200, "ok") })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { Text(w, 200, "ok") })
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		entries, size, live := vol.snapshot()
 		perRead := 0.0
 		if reads := stats.Get("haystack_store_reads_total"); reads > 0 {
 			perRead = stats.Get("haystack_store_disk_reads_total") / reads
 		}
-		common.Text(w, 200, stats.Render(map[string]float64{
+		Text(w, 200, stats.Render(map[string]float64{
 			"haystack_store_index_entries":     float64(entries),
 			"haystack_store_volume_bytes":      float64(size),
 			"haystack_store_live_bytes":        float64(live),
@@ -278,61 +277,61 @@ func main() {
 	mux.HandleFunc("POST /compact", func(w http.ResponseWriter, r *http.Request) {
 		freed, err := vol.Compact()
 		if err != nil {
-			common.Text(w, 500, err.Error())
+			Text(w, 500, err.Error())
 			return
 		}
 		b, _ := json.Marshal(map[string]int64{"freed_bytes": freed})
-		common.Reply(w, 200, "application/json", b)
+		Reply(w, 200, "application/json", b)
 	})
 	mux.HandleFunc("GET /needle/{key}", func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("key")
 		if !keyRe.MatchString(key) {
-			common.Text(w, 400, "bad key")
+			Text(w, 400, "bad key")
 			return
 		}
 		stats.Inc("haystack_store_reads_total")
 		data, err := vol.Get(key)
 		if err != nil {
-			common.Text(w, 500, err.Error())
+			Text(w, 500, err.Error())
 			return
 		}
 		if data == nil {
-			common.Text(w, 404, "not found")
+			Text(w, 404, "not found")
 			return
 		}
 		stats.Inc("haystack_store_disk_reads_total")
-		common.Reply(w, 200, "application/octet-stream", data)
+		Reply(w, 200, "application/octet-stream", data)
 	})
 	mux.HandleFunc("PUT /needle/{key}", func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("key")
 		if !keyRe.MatchString(key) {
-			common.Text(w, 400, "bad key")
+			Text(w, 400, "bad key")
 			return
 		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
 		if err != nil {
-			common.Text(w, 400, err.Error())
+			Text(w, 400, err.Error())
 			return
 		}
 		if err := vol.Put(key, data); err != nil {
-			common.Text(w, 500, err.Error())
+			Text(w, 500, err.Error())
 			return
 		}
 		stats.Inc("haystack_store_writes_total")
-		common.Text(w, 201, "stored")
+		Text(w, 201, "stored")
 	})
 	mux.HandleFunc("DELETE /needle/{key}", func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("key")
 		if !keyRe.MatchString(key) {
-			common.Text(w, 400, "bad key")
+			Text(w, 400, "bad key")
 			return
 		}
 		if err := vol.Delete(key); err != nil {
-			common.Text(w, 500, err.Error())
+			Text(w, 500, err.Error())
 			return
 		}
 		stats.Inc("haystack_store_deletes_total")
 		w.WriteHeader(204)
 	})
-	common.Serve("7000", mux)
+	Serve("7000", mux)
 }

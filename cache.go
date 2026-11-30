@@ -1,9 +1,11 @@
 // Read-through in-memory LRU cache (used twice: photo cache and directory cache).
 //
 // GET /obj/{key}?origin=<url>&origin=<url>[&ttl=<seconds>]
-//   hit  -> 200 + X-Cache: HIT
-//   miss -> try the origins in order, cache the first 200, return it + X-Cache: MISS
-//   404 only if every origin answered 404; otherwise 502 and X-Failed lists unreachable origins.
+//
+//	hit  -> 200 + X-Cache: HIT
+//	miss -> try the origins in order, cache the first 200, return it + X-Cache: MISS
+//	404 only if every origin answered 404; otherwise 502 and X-Failed lists unreachable origins.
+//
 // DELETE /obj/{key} -> invalidate.
 package main
 
@@ -14,8 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"haystack/internal/common"
 )
 
 type item struct {
@@ -92,19 +92,18 @@ func (c *LRU) stats() (entries int, used int64) {
 	return c.ll.Len(), c.used
 }
 
-func main() {
-	common.HandleSubcommands("6000")
-	maxBytes, _ := strconv.ParseInt(common.Env("CACHE_MAX_BYTES", "67108864"), 10, 64)
-	originMs, _ := strconv.Atoi(common.Env("ORIGIN_TIMEOUT_MS", "1000"))
+func runCache() {
+	maxBytes, _ := strconv.ParseInt(Env("CACHE_MAX_BYTES", "67108864"), 10, 64)
+	originMs, _ := strconv.Atoi(Env("ORIGIN_TIMEOUT_MS", "1000"))
 	originTimeout := time.Duration(originMs) * time.Millisecond
 	cache := &LRU{max: maxBytes, ll: list.New(), m: map[string]*list.Element{}}
-	stats := common.NewCounters()
+	stats := NewCounters()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { common.Text(w, 200, "ok") })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { Text(w, 200, "ok") })
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		n, used := cache.stats()
-		common.Text(w, 200, stats.Render(map[string]float64{
+		Text(w, 200, stats.Render(map[string]float64{
 			"haystack_cache_hits_total": 0, "haystack_cache_misses_total": 0,
 			"haystack_cache_entries": float64(n), "haystack_cache_bytes": float64(used)}))
 	})
@@ -117,7 +116,7 @@ func main() {
 		if it, ok := cache.Get(key); ok {
 			stats.Inc("haystack_cache_hits_total")
 			w.Header().Set("X-Cache", "HIT")
-			common.Reply(w, 200, it.ctype, it.data)
+			Reply(w, 200, it.ctype, it.data)
 			return
 		}
 		stats.Inc("haystack_cache_misses_total")
@@ -126,7 +125,7 @@ func main() {
 		var failed []string
 		notFound := 0
 		for i, origin := range q["origin"] {
-			status, hdr, data, err := common.Call("GET", origin, nil, originTimeout)
+			status, hdr, data, err := Call("GET", origin, nil, originTimeout)
 			if err != nil {
 				failed = append(failed, strconv.Itoa(i))
 				continue
@@ -139,7 +138,7 @@ func main() {
 				}
 				w.Header().Set("X-Cache", "MISS")
 				w.Header().Set("X-Failed", strings.Join(failed, ","))
-				common.Reply(w, 200, ctype, data)
+				Reply(w, 200, ctype, data)
 				return
 			case 404:
 				notFound++
@@ -149,10 +148,10 @@ func main() {
 		}
 		w.Header().Set("X-Failed", strings.Join(failed, ","))
 		if len(failed) == 0 && notFound > 0 {
-			common.Text(w, 404, "not found")
+			Text(w, 404, "not found")
 			return
 		}
-		common.Text(w, 502, "origins unavailable")
+		Text(w, 502, "origins unavailable")
 	})
-	common.Serve("6000", mux)
+	Serve("6000", mux)
 }

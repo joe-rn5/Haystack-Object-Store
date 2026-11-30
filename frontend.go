@@ -28,8 +28,6 @@ import (
 
 	"github.com/HugoSmits86/nativewebp"
 	xdraw "golang.org/x/image/draw"
-
-	"haystack/internal/common"
 )
 
 const (
@@ -38,12 +36,12 @@ const (
 )
 
 var (
-	directoryURL = common.Env("DIRECTORY_URL", "http://directory:9000")
-	dircacheURL  = common.Env("DIRCACHE_URL", "http://dircache:6000")
-	cacheURL     = common.Env("CACHE_URL", "http://cache1:6000")
+	directoryURL = Env("DIRECTORY_URL", "http://directory:9000")
+	dircacheURL  = Env("DIRCACHE_URL", "http://dircache:6000")
+	cacheURL     = Env("CACHE_URL", "http://cache1:6000")
 	storeNames   []string
 	storeURLs    = map[string]string{}
-	stats        = common.NewCounters()
+	fstats       = NewCounters()
 	idRe         = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 	errNotFound    = errors.New("not found")
@@ -56,13 +54,6 @@ var (
 	latencies = make([]float64, 0, 2000)
 	latNext   int
 )
-
-type Record struct {
-	ID         string   `json:"id"`
-	Stores     []string `json:"stores"`
-	FullBytes  int      `json:"full_bytes"`
-	ThumbBytes int      `json:"thumb_bytes"`
-}
 
 // ---- failure tracking ----
 
@@ -165,16 +156,16 @@ func lookup(pid string) (*Record, error) {
 	}
 	origin := directoryURL + "/photos/" + pid
 	if isUp("dircache") {
-		st, hdr, body, err := common.Call("GET", dircacheURL+"/obj/dir_"+pid+"?ttl=30&origin="+url.QueryEscape(origin), nil, 5*time.Second)
+		st, hdr, body, err := Call("GET", dircacheURL+"/obj/dir_"+pid+"?ttl=30&origin="+url.QueryEscape(origin), nil, 5*time.Second)
 		if err != nil {
 			markDown("dircache")
 		} else {
 			switch st {
 			case 200:
 				if hdr.Get("X-Cache") == "HIT" {
-					stats.Inc("haystack_dircache_hits_total")
+					fstats.Inc("haystack_dircache_hits_total")
 				} else {
-					stats.Inc("haystack_dircache_misses_total")
+					fstats.Inc("haystack_dircache_misses_total")
 				}
 				return parseRecord(body)
 			case 404:
@@ -183,7 +174,7 @@ func lookup(pid string) (*Record, error) {
 			return nil, errUnavailable
 		}
 	}
-	st, _, body, err := common.Call("GET", origin, nil, 3*time.Second)
+	st, _, body, err := Call("GET", origin, nil, 3*time.Second)
 	if err != nil {
 		return nil, errUnavailable
 	}
@@ -219,7 +210,7 @@ func fetchPhoto(pid, size string, rec *Record) ([]byte, error) {
 		q.Add("origin", origins[i])
 	}
 	if isUp("cache") {
-		st, hdr, body, err := common.Call("GET", cacheURL+"/obj/"+key+"?"+q.Encode(), nil, 5*time.Second)
+		st, hdr, body, err := Call("GET", cacheURL+"/obj/"+key+"?"+q.Encode(), nil, 5*time.Second)
 		if err != nil {
 			markDown("cache")
 		} else {
@@ -231,9 +222,9 @@ func fetchPhoto(pid, size string, rec *Record) ([]byte, error) {
 			switch st {
 			case 200:
 				if hdr.Get("X-Cache") == "HIT" {
-					stats.Inc("haystack_cache_hits_total")
+					fstats.Inc("haystack_cache_hits_total")
 				} else {
-					stats.Inc("haystack_cache_misses_total")
+					fstats.Inc("haystack_cache_misses_total")
 				}
 				return body, nil
 			case 404:
@@ -242,10 +233,10 @@ func fetchPhoto(pid, size string, rec *Record) ([]byte, error) {
 			return nil, errUnavailable
 		}
 	}
-	stats.Inc("haystack_cache_bypass_total") // cache is down: go straight to the stores
+	fstats.Inc("haystack_cache_bypass_total") // cache is down: go straight to the stores
 	notFound := false
 	for i, o := range origins {
-		st, _, body, err := common.Call("GET", o, nil, 1500*time.Millisecond)
+		st, _, body, err := Call("GET", o, nil, 1500*time.Millisecond)
 		if err != nil {
 			markDown(names[i])
 			continue
@@ -270,10 +261,10 @@ func handleRead(w http.ResponseWriter, r *http.Request) {
 		size = "full"
 	}
 	if size != "full" && size != "thumb" {
-		common.Text(w, 400, "size must be full or thumb")
+		Text(w, 400, "size must be full or thumb")
 		return
 	}
-	stats.Inc("haystack_reads_total")
+	fstats.Inc("haystack_reads_total")
 	pid := r.PathValue("id")
 	rec, err := lookup(pid)
 	var data []byte
@@ -281,16 +272,16 @@ func handleRead(w http.ResponseWriter, r *http.Request) {
 		data, err = fetchPhoto(pid, size, rec)
 	}
 	if errors.Is(err, errUnavailable) {
-		stats.Inc("haystack_read_errors_total")
-		common.Text(w, 503, "service unavailable")
+		fstats.Inc("haystack_read_errors_total")
+		Text(w, 503, "service unavailable")
 		return
 	}
 	observe(time.Since(t0))
 	if err != nil {
-		common.Text(w, 404, "not found")
+		Text(w, 404, "not found")
 		return
 	}
-	common.Reply(w, 200, "image/webp", data)
+	Reply(w, 200, "image/webp", data)
 }
 
 func writeReplica(name, pid string, full, thumb []byte) bool {
@@ -298,7 +289,7 @@ func writeReplica(name, pid string, full, thumb []byte) bool {
 		size string
 		data []byte
 	}{{"full", full}, {"thumb", thumb}} {
-		st, _, _, err := common.Call("PUT", storeURLs[name]+"/needle/"+pid+"_"+p.size, p.data, 3*time.Second)
+		st, _, _, err := Call("PUT", storeURLs[name]+"/needle/"+pid+"_"+p.size, p.data, 3*time.Second)
 		if err != nil || st != 201 {
 			markDown(name)
 			return false
@@ -310,17 +301,17 @@ func writeReplica(name, pid string, full, thumb []byte) bool {
 func handleUpload(w http.ResponseWriter, r *http.Request) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
 	if err != nil {
-		common.Text(w, 400, "bad body")
+		Text(w, 400, "bad body")
 		return
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		common.Text(w, 400, "not a valid image")
+		Text(w, 400, "not a valid image")
 		return
 	}
 	full, thumb, err := makeSizes(img)
 	if err != nil {
-		common.Text(w, 500, "encode failed")
+		Text(w, 500, "encode failed")
 		return
 	}
 	raw := make([]byte, 16)
@@ -341,81 +332,80 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(ok) == 0 {
-		common.Text(w, 503, "no store accepted the write")
+		Text(w, 503, "no store accepted the write")
 		return
 	}
 	meta, _ := json.Marshal(Record{Stores: ok, FullBytes: len(full), ThumbBytes: len(thumb)})
-	st, _, _, err := common.Call("PUT", directoryURL+"/photos/"+pid, meta, 3*time.Second)
+	st, _, _, err := Call("PUT", directoryURL+"/photos/"+pid, meta, 3*time.Second)
 	if err != nil || st != 201 {
-		common.Text(w, 503, "directory unavailable")
+		Text(w, 503, "directory unavailable")
 		return
 	}
-	stats.Inc("haystack_uploads_total")
+	fstats.Inc("haystack_uploads_total")
 	b, _ := json.Marshal(map[string]string{"id": pid})
-	common.Reply(w, 201, "application/json", b)
+	Reply(w, 201, "application/json", b)
 }
 
 func handleDelete(w http.ResponseWriter, r *http.Request) {
 	pid := r.PathValue("id")
 	if !idRe.MatchString(pid) {
-		common.Text(w, 404, "not found")
+		Text(w, 404, "not found")
 		return
 	}
-	st, _, body, err := common.Call("DELETE", directoryURL+"/photos/"+pid, nil, 3*time.Second)
+	st, _, body, err := Call("DELETE", directoryURL+"/photos/"+pid, nil, 3*time.Second)
 	if err != nil {
-		common.Text(w, 503, "directory unavailable")
+		Text(w, 503, "directory unavailable")
 		return
 	}
 	if st == 404 {
-		common.Text(w, 404, "not found")
+		Text(w, 404, "not found")
 		return
 	}
 	rec, perr := parseRecord(body)
 	if perr != nil {
-		common.Text(w, 503, "directory error")
+		Text(w, 503, "directory error")
 		return
 	}
 	// invalidate caches (a cache that is down is empty; dircache entries also expire after 30 s)
 	for _, u := range []string{dircacheURL + "/obj/dir_" + pid, cacheURL + "/obj/" + pid + "_full", cacheURL + "/obj/" + pid + "_thumb"} {
-		common.Call("DELETE", u, nil, time.Second)
+		Call("DELETE", u, nil, time.Second)
 	}
 	for _, name := range rec.Stores {
 		for _, size := range []string{"full", "thumb"} {
 			if base, ok := storeURLs[name]; ok {
-				common.Call("DELETE", base+"/needle/"+pid+"_"+size, nil, 2*time.Second) // stale replica is hidden by the directory
+				Call("DELETE", base+"/needle/"+pid+"_"+size, nil, 2*time.Second) // stale replica is hidden by the directory
 			}
 		}
 	}
-	stats.Inc("haystack_deletes_total")
+	fstats.Inc("haystack_deletes_total")
 	w.WriteHeader(204)
 }
 
 func handleHealthz(w http.ResponseWriter, r *http.Request) {
-	if st, _, _, err := common.Call("GET", directoryURL+"/healthz", nil, time.Second); err == nil && st == 200 {
+	if st, _, _, err := Call("GET", directoryURL+"/healthz", nil, time.Second); err == nil && st == 200 {
 		for _, n := range storeNames {
-			if st, _, _, err := common.Call("GET", storeURLs[n]+"/healthz", nil, time.Second); err == nil && st == 200 {
-				common.Text(w, 200, "ok")
+			if st, _, _, err := Call("GET", storeURLs[n]+"/healthz", nil, time.Second); err == nil && st == 200 {
+				Text(w, 200, "ok")
 				return
 			}
 		}
 	}
-	common.Text(w, 503, "cannot serve reads")
+	Text(w, 503, "cannot serve reads")
 }
 
 func handleMetrics(w http.ResponseWriter, r *http.Request) {
-	common.Text(w, 200, stats.Render(map[string]float64{
+	Text(w, 200, fstats.Render(map[string]float64{
 		`haystack_read_latency_seconds{quantile="0.5"}`:  quantile(0.5),
 		`haystack_read_latency_seconds{quantile="0.99"}`: quantile(0.99),
-		"haystack_read_latency_seconds_count":             stats.Get("haystack_reads_total"),
-		"haystack_cache_hits_total":                       0,
-		"haystack_cache_misses_total":                     0,
-		"haystack_cache_bypass_total":                     0,
+		"haystack_read_latency_seconds_count":            fstats.Get("haystack_reads_total"),
+		"haystack_cache_hits_total":                      0,
+		"haystack_cache_misses_total":                    0,
+		"haystack_cache_bypass_total":                    0,
 	}))
 }
 
-func main() {
-	common.HandleSubcommands("8080")
-	for _, p := range strings.Split(common.Env("STORES", "store1=http://store1:7000,store2=http://store2:7000"), ",") {
+func runFrontend() {
+	for _, p := range strings.Split(Env("STORES", "store1=http://store1:7000,store2=http://store2:7000"), ",") {
 		if name, u, ok := strings.Cut(p, "="); ok {
 			storeNames = append(storeNames, name)
 			storeURLs[name] = u
@@ -427,5 +417,5 @@ func main() {
 	mux.HandleFunc("POST /photos", handleUpload)
 	mux.HandleFunc("GET /photos/{id}", handleRead)
 	mux.HandleFunc("DELETE /photos/{id}", handleDelete)
-	common.Serve("8080", mux)
+	Serve("8080", mux)
 }
